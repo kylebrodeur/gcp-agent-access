@@ -1,0 +1,227 @@
+#!/usr/bin/env bash
+# gcp-agent-auth <scope> [--check] - folder-scoped GCP agent auth, generic.
+#
+# One engine, many scopes. Each scope (scopes/<name>.env) pairs a folder
+# tree with a service account, a gcloud config dir and a 1Password
+# document holding that account's key. Shells started inside the folder
+# run gcloud and Google client libraries as the service account;
+# everywhere else your own login is untouched.
+#
+#   gcp-agent-auth <scope> --check   verify the scope (never changes state)
+#   gcp-agent-auth <scope>           (re)pull the key from 1Password and
+#                                    activate the service account
+#   gcp-agent-auth --list            list scopes
+#
+# Never prints key material or tokens. Exits non-zero if anything fails.
+set -euo pipefail
+
+TOOL_HOME="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SCOPES_DIR="${TOOL_HOME}/scopes"
+FAILS=0
+
+quiet() { grep -vE 'WARNING: Could not setup log|configuration directory may not|To learn more, see' || true; }
+pass() { echo "PASS  $*"; }
+fail() { echo "FAIL  $*"; FAILS=$((FAILS + 1)); }
+
+list_scopes() {
+  local f name
+  while IFS= read -r f; do
+    name="$(basename "${f}" .env)"
+    case "${name}" in _template) continue ;; esac
+    # shellcheck disable=SC1090
+    . "${f}"
+    printf '%-16s %-55s %s\n' "${SCOPE_NAME}" "$HOME/${SCOPE_DIR}" "${SA}"
+  done < <(scope_files)
+}
+
+# All scope files, shared dir first, then overlay dirs from
+# GCP_AGENT_SCOPES_EXTRA (colon-separated), deduped by name (first wins).
+# Output: one path per line. Callers MUST iterate with `while read`, never
+# with an unquoted for-loop over IFS tricks (paths can contain anything).
+scope_files() {
+  local seen="" d f name
+  for f in "${SCOPES_DIR}"/*.env; do
+    [ -f "${f}" ] || continue
+    name="$(basename "${f}" .env)"
+    [ "${name}" = "_template" ] && continue
+    printf '%s\n' "${f}"
+    seen="${seen:+${seen}:}${name}"
+  done
+  IFS=':' read -r -a extra <<< "${GCP_AGENT_SCOPES_EXTRA:-}"
+  for d in "${extra[@]}"; do
+    d="${d/#\~/${HOME:-}}"
+    for f in "${d}"/*.env; do
+      [ -f "${f}" ] || continue
+      name="$(basename "${f}" .env)"
+      [ "${name}" = "_template" ] && continue
+      case "${seen}:" in *"${name}:"*) continue ;; esac
+      printf '%s\n' "${f}"
+      seen="${seen:+${seen}:}${name}"
+    done
+  done
+  return 0
+}
+
+# Dedup happens here, in one pass, in file order.
+load_scope() {
+  local want="$1" f name match="" seen=""
+  while IFS= read -r f; do
+    [ -n "${f}" ] || continue
+    name="$(basename "${f}" .env)"
+    case "${seen}:" in *"${name}:"*) continue ;; esac
+    seen="${seen:+${seen}:}${name}"
+    if [ -z "${match}" ] && [ "${name}" = "${want}" ]; then match="${f}"; fi
+  done < <(scope_files)
+  if [ -z "${match}" ]; then
+    echo "unknown scope: ${want} (known: $(list_scopes | awk '{printf "%s ", $1}'))" >&2
+    exit 1
+  fi
+  # shellcheck disable=SC1090
+  . "${match}"
+  CFG_ROOT="${HOME}/${CLOUDSDK_CONFIG_DIR:?}"
+  KEY="${CFG_ROOT}/${KEY_FILE:?}"
+  FOLDER="${HOME}/${SCOPE_DIR:?}"
+}
+
+# The op CLI is a hard dependency: every key comes from a 1Password
+# document. If it is missing, say so plainly and point at the
+# documented install path. This tool never searches disk for an
+# installer: its dependency on 1Password is the contract "op on PATH",
+# nothing more.
+require_op() {
+  if ! command -v op >/dev/null 2>&1; then
+    echo "error: 'op' (1Password CLI) is not on PATH." >&2
+    echo "  Install it first, e.g.:" >&2
+    echo "    https://developer.1password.com/docs/cli (official)" >&2
+    echo "    the op-agent-access installer, if you use that family (verified install: --version/--sha256 or signature gate)" >&2
+    exit 2
+  fi
+}
+
+# Multi-account: the engine owns configuration "default" (the agent SA).
+# A named configuration is created once, logged in interactively, and
+# from then on never touched by activation -- activating the SA never
+# overwrites or logs out another account's configuration.
+cfg_create_login() {
+  local name="$1"
+  export CLOUDSDK_CONFIG="${CFG_ROOT}"
+  if gcloud config configurations describe "${name}" >/dev/null 2>&1; then
+    echo "configuration '${name}' already exists in ${CFG_ROOT}; logging in (browser may open)" >&2
+  else
+    gcloud config configurations create "${name}" 2>&1 | quiet >&2
+    echo "created configuration '${name}' in ${CFG_ROOT}" >&2
+  fi
+  gcloud config configurations activate "${name}" 2>&1 | quiet >&2
+  gcloud auth login --no-launch-browser 2>&1 | quiet >&2
+  echo "done: '${name}' logged in; switch back with: gcp-agent-auth ${SCOPE_NAME} --use default -- <cmd>" >&2
+}
+
+cfg_use() {
+  local name="$1"; shift
+  export CLOUDSDK_CONFIG="${CFG_ROOT}"
+  if ! gcloud config configurations describe "${name}" >/dev/null 2>&1; then
+    echo "error: configuration '${name}' does not exist in ${CFG_ROOT}." >&2
+    echo "  create + login once: gcp-agent-auth ${SCOPE_NAME} --config ${name}" >&2
+    exit 1
+  fi
+  gcloud config configurations activate "${name}" 2>&1 | quiet >&2
+  exec "$@"
+}
+
+check() {
+  echo ""
+  echo "== ${CLOUDSDK_CONFIG_DIR} (this script's own environment)"
+  echo "config:  ${CFG_ROOT}"
+  echo "account: $(gcloud config get-value account 2>&1 | quiet)"
+  echo "vault:   ${OP_VAULT:?scope file must set OP_VAULT}"
+  local other_cfgs
+  other_cfgs=$(gcloud config configurations list --format="value(name)" 2>/dev/null | grep -v "^default$" | tr '\n' ' ' || true)
+  if [ -n "${other_cfgs}" ]; then
+    echo "other:   configurations ${other_cfgs}(untouched by activation; one command as one of them: gcp-agent-auth ${SCOPE_NAME} --use <name> -- <cmd>)"
+  fi
+  if [ -f "${KEY}" ]; then
+    echo "keyfile: ${KEY} ($(stat -f %OLp "${KEY}" 2>/dev/null || stat -c %a "${KEY}" 2>/dev/null), key_id $(python3 -c "import json; print(json.load(open('${KEY}'))['private_key_id'])" 2>/dev/null || echo unknown))"
+  else
+    echo "keyfile: missing (${KEY})"
+  fi
+  if gcloud auth print-access-token >/dev/null 2>&1; then echo "gcloud:  ok"; else echo "gcloud:  FAILED"; fi
+  if [ -n "${GOOGLE_APPLICATION_CREDENTIALS:-}" ] && [ -f "${GOOGLE_APPLICATION_CREDENTIALS}" ]; then
+    if gcloud auth application-default print-access-token >/dev/null 2>&1; then echo "ADC:     ok (GOOGLE_APPLICATION_CREDENTIALS)"; else echo "ADC:     FAILED"; fi
+  else
+    echo "ADC:     (GOOGLE_APPLICATION_CREDENTIALS not set — sourced via env.sh when inside ${SCOPE_DIR})"
+  fi
+  harness
+  echo ""
+  if [ "${FAILS}" -eq 0 ]; then echo "summary: all checks passed"; else echo "summary: ${FAILS} check(s) failed"; fi
+  return ${FAILS}
+}
+
+harness() {
+  echo ""
+  echo "== harness (~/.zshenv guard, clean zsh shells)"
+  if grep -qF "${GUARD}" ~/.zshenv 2>/dev/null; then pass "guard present in ~/.zshenv"; else fail "guard missing in ~/.zshenv — run: grep -qF '${GUARD}' ~/.zshenv || { cp -p ~/.zshenv ~/.zshenv.bak-\$(date +%F); cat \"${SCOPE_HOME}/zshenv-snippet.zsh\" >> ~/.zshenv; }"; fi
+  if zsh -n ~/.zshenv 2>/dev/null; then pass "zsh -n ~/.zshenv (syntax ok)"; else fail "zsh -n ~/.zshenv syntax error"; fi
+  local in_out
+  in_out=$(env -i HOME="${HOME}" USER="${USER:-}" PATH="/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin" zsh -c "cd \"${FOLDER}\" && . ~/.zshenv 2>/dev/null; echo \"\${CLOUDSDK_CONFIG:-empty}\"" 2>&1)
+  if echo "${in_out}" | grep -q "$(basename "${CFG_ROOT}")"; then pass "in ${SCOPE_DIR}: CLOUDSDK_CONFIG=${in_out}"; else fail "in ${SCOPE_DIR}: CLOUDSDK_CONFIG=${in_out} (expected ${CFG_ROOT})"; fi
+  local out_home
+  out_home=$(env -i HOME="${HOME}" USER="${USER:-}" PATH="/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin" zsh -c "cd \"${HOME}\" && . ~/.zshenv 2>/dev/null; echo \"\${CLOUDSDK_CONFIG:-empty}\"" 2>&1)
+  if [ "${out_home}" = "empty" ]; then pass "from ~: CLOUDSDK_CONFIG empty (not leaking)"; else fail "from ~: CLOUDSDK_CONFIG=${out_home} (should be empty)"; fi
+}
+
+case "${1:-}" in
+  --list|-l) list_scopes; exit 0 ;;
+  ""|-h|--help)
+    echo "usage: gcp-agent-auth <scope> [--check] | gcp-agent-auth <scope> --config <name> | gcp-agent-auth <scope> --use <name> -- <cmd> | gcp-agent-auth --list"
+    exit 1 ;;
+esac
+
+load_scope "$1"
+shift
+
+export CLOUDSDK_COMPONENT_MANAGER_DISABLE_UPDATE_CHECK=1
+# Desktop auth wants biometric unlock; an agent running under a
+# 1Password service account has no biometrics and its token env must
+# not be overwritten, so this is desktop-mode only.
+if [ -z "${OP_SERVICE_ACCOUNT_TOKEN:-}" ] && [ -z "${OP_SERVICE_ACCOUNT_TOKEN_CMD:-}" ]; then
+  export OP_BIOMETRIC_UNLOCK_ENABLED=true
+fi
+export CLOUDSDK_CONFIG="${CFG_ROOT}"
+
+# Multi-account subcommands (scope loaded; these never touch the SA key).
+case "${1:-}" in
+  --config)
+    require_op
+    cfg_create_login "${2:?--config needs a configuration name}"
+    exit 0 ;;
+  --use)
+    cfg_use "${2:?--use needs a configuration name}" "${@:3}"
+    exit 0 ;;
+  --check) check; exit $? ;;
+esac
+
+# Activate path: the engine owns the "default" configuration only.
+# Any other configuration in this scope dir is never overwritten,
+# re-authenticated, or made active here.
+mkdir -p "${CFG_ROOT}"
+chmod 700 "${CFG_ROOT}"
+umask 077
+require_op
+# The vault is whatever the scope says: a personal vault, or (the agent
+# pattern) a dedicated agent vault reached through a 1Password service
+# account - see op-agent-access's AGENT_SETUP. No default: a scope that
+# does not name its vault is a broken scope, not a guessable one.
+op document get "${OP_ITEM}" --vault "${OP_VAULT:?scope file must set OP_VAULT}" --out-file "${KEY}" --force >/dev/null
+chmod 600 "${KEY}"
+gcloud config configurations activate default 2>&1 | quiet
+gcloud auth activate-service-account "${SA}" --key-file="${KEY}" 2>&1 | quiet
+gcloud config set account "${SA}" 2>&1 | quiet
+gcloud config set project "${PROJECT}" 2>&1 | quiet
+if [ -n "${POST_ACTIVATE:-}" ]; then
+  if [ ! -f "${POST_ACTIVATE}" ]; then
+    echo "error: POST_ACTIVATE set but not a file: ${POST_ACTIVATE}" >&2; exit 1
+  fi
+  # shellcheck disable=SC1090
+  . "${POST_ACTIVATE}"
+fi
+check

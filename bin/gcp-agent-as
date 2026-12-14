@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# gcp-agent-as <scope> <command...> - run one command as the scope's OWNER
+# login, overriding the agent identity for this process. For owner-only
+# actions the agent cannot do (IAM changes, key minting, key creation).
+#
+# The owner login is per installation, never hardcoded: the scope file
+# sets OWNER_ACCOUNT, or the caller exports GCP_AGENT_OWNER_ACCOUNT
+# (install-level config may also set it; the env wins). Without either,
+# this refuses rather than guessing - running owner commands as the agent
+# SA is exactly the mistake this script exists to avoid.
+set -euo pipefail
+TOOL_HOME="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SCOPES_DIR="${TOOL_HOME}/scopes"
+scope="$1"; shift
+
+scope_file="${SCOPES_DIR}/${scope}.env"
+if [ ! -f "${scope_file}" ]; then
+  # scopes may also come from an overlay dir (GCP_AGENT_SCOPES_EXTRA)
+  for cand in ${GCP_AGENT_SCOPES_EXTRA:-}/scope ${GCP_AGENT_SCOPES_EXTRA:-}/*.env; do
+    if [ -f "$cand" ] && grep -q "SCOPE_NAME=\"${scope}\"" "$cand"; then
+      scope_file="$cand"; break
+    fi
+  done
+fi
+[ -f "${scope_file}" ] || { echo "unknown scope: ${scope}" >&2; exit 1; }
+# shellcheck disable=SC1090
+. "${scope_file}"
+
+export CLOUDSDK_CONFIG="${HOME}/${CLOUDSDK_CONFIG_DIR:?}"
+owner="${GCP_AGENT_OWNER_ACCOUNT:-${OWNER_ACCOUNT:-}}"
+if [ -z "${owner}" ]; then
+  echo "error: no owner login configured for scope '${scope}'." >&2
+  echo "  set OWNER_ACCOUNT in the scope file, or export GCP_AGENT_OWNER_ACCOUNT before calling" >&2
+  exit 1
+fi
+export CLOUDSDK_CORE_ACCOUNT="${owner}"
+unset GOOGLE_APPLICATION_CREDENTIALS
+exec "$@"

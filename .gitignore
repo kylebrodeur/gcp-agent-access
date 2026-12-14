@@ -1,0 +1,11 @@
+# OS noise
+.DS_Store
+__pycache__/
+*.pyc
+
+# Local code-intelligence index database.
+.codegraph/codegraph.db
+
+# Session/agent scratch
+.claude/
+.codex-worktrees/
