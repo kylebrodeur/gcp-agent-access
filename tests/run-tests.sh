@@ -83,8 +83,8 @@ run_engine demo --check >/dev/null 2>&1
 mkdir -p "$FAKE_HOME/workspace/demo"
 cat > "$FAKE_HOME/.zshenv" <<EOF
 # demo scope
-case "\$PWD" in
-  "\$HOME/workspace/demo"*)
+case "\$PWD/" in
+  "\$HOME/workspace/demo/"*)
     export CLOUDSDK_CONFIG="\${HOME}/.config/gcloud-demo"
     ;;
 esac

@@ -156,16 +156,40 @@ check() {
   return ${FAILS}
 }
 
+# Run a command with a working directory, without a subshell cd.
+# `cd` inside a `zsh -c` string runs AFTER zsh has already read
+# ~/.zshenv, which is why the guard has to be checked from a shell that
+# STARTS in the directory.
+run_in_dir() {
+  local dir="$1"; shift
+  ( cd "${dir}" && "$@" )
+}
+
 harness() {
   echo ""
   echo "== harness (~/.zshenv guard, clean zsh shells)"
   if grep -qF "${GUARD}" ~/.zshenv 2>/dev/null; then pass "guard present in ~/.zshenv"; else fail "guard missing in ~/.zshenv — run: grep -qF '${GUARD}' ~/.zshenv || { cp -p ~/.zshenv ~/.zshenv.bak-\$(date +%F); cat \"${SCOPE_HOME}/zshenv-snippet.zsh\" >> ~/.zshenv; }"; fi
   if zsh -n ~/.zshenv 2>/dev/null; then pass "zsh -n ~/.zshenv (syntax ok)"; else fail "zsh -n ~/.zshenv syntax error"; fi
+  # zsh reads ~/.zshenv AT STARTUP, before any command in -c runs. Two
+  # consequences, both handled here:
+  #   - the shell has to START in the directory being tested, so the
+  #     guard sees the right $PWD at startup (a `cd` inside the command
+  #     string is too late);
+  #   - macOS resolves /var to /private/var, so a shell's startup $PWD
+  #     is physical while $HOME is logical. Re-sourcing the guard after
+  #     the `cd` makes $PWD logical and the guard's own $HOME pattern
+  #     match. (The old code did the re-source but not the startup
+  #     directory, which made the "from ~" check report a leak that was
+  #     never there.)
   local in_out
-  in_out=$(env -i HOME="${HOME}" USER="${USER:-}" PATH="/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin" zsh -c "cd \"${FOLDER}\" && . ~/.zshenv 2>/dev/null; echo \"\${CLOUDSDK_CONFIG:-empty}\"" 2>&1)
+  in_out=$(run_in_dir "${FOLDER}" env -i HOME="${HOME}" USER="${USER:-}" \
+    PATH="/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin" \
+    zsh -c "cd \"${FOLDER}\" && . ~/.zshenv 2>/dev/null; echo \"\${CLOUDSDK_CONFIG:-empty}\"" 2>&1 < /dev/null)
   if echo "${in_out}" | grep -q "$(basename "${CFG_ROOT}")"; then pass "in ${SCOPE_DIR}: CLOUDSDK_CONFIG=${in_out}"; else fail "in ${SCOPE_DIR}: CLOUDSDK_CONFIG=${in_out} (expected ${CFG_ROOT})"; fi
   local out_home
-  out_home=$(env -i HOME="${HOME}" USER="${USER:-}" PATH="/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin" zsh -c "cd \"${HOME}\" && . ~/.zshenv 2>/dev/null; echo \"\${CLOUDSDK_CONFIG:-empty}\"" 2>&1)
+  out_home=$(run_in_dir "${HOME}" env -i HOME="${HOME}" USER="${USER:-}" \
+    PATH="/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin" \
+    zsh -c "cd \"${HOME}\" && . ~/.zshenv 2>/dev/null; echo \"\${CLOUDSDK_CONFIG:-empty}\"" 2>&1 < /dev/null)
   if [ "${out_home}" = "empty" ]; then pass "from ~: CLOUDSDK_CONFIG empty (not leaking)"; else fail "from ~: CLOUDSDK_CONFIG=${out_home} (should be empty)"; fi
 }
 
