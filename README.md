@@ -13,6 +13,13 @@ login stays untouched everywhere else.
 - Key source: a 1Password document named by the scope, in a vault the
   scope names. The engine never prints key material or tokens.
 
+Multi-account: `default` is the agent SA and stays the active
+configuration. Extra logins live in their own named configurations
+(`gcp-agent-auth <scope> --config <name> [--account <email>]`) and are
+reached per process only (`--use <name> -- <cmd>`,
+`gcloud --configuration <name>`, or `CLOUDSDK_ACTIVE_CONFIG_NAME`);
+nothing in the engine activates them.
+
 Install and usage: see the README, or use the family CLI
 (`agsec doctor <scope>`) from the secure-agent-access release.
 
