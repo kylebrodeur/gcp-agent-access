@@ -15,11 +15,21 @@ scope="$1"; shift
 
 scope_file="${SCOPES_DIR}/${scope}.env"
 if [ ! -f "${scope_file}" ]; then
-  # scopes may also come from an overlay dir (GCP_AGENT_SCOPES_EXTRA)
-  for cand in ${GCP_AGENT_SCOPES_EXTRA:-}/scope ${GCP_AGENT_SCOPES_EXTRA:-}/*.env; do
-    if [ -f "$cand" ] && grep -q "SCOPE_NAME=\"${scope}\"" "$cand"; then
-      scope_file="$cand"; break
-    fi
+  # Scopes may also come from overlay dirs (GCP_AGENT_SCOPES_EXTRA).
+  # The same colon-split, quoted lookup gcp-agent-auth's scope_files()
+  # uses: the variable may hold several dirs, and a dir path may
+  # contain spaces. One way to do it, in both engines.
+  IFS=':' read -r -a extra <<< "${GCP_AGENT_SCOPES_EXTRA:-}"
+  for d in "${extra[@]}"; do
+    d="${d/#\~/${HOME:-}}"
+    for cand in "${d}"/*.env; do
+      [ -f "${cand}" ] || continue
+      if [ "$(basename "${cand}" .env)" = "${scope}" ] || grep -q "SCOPE_NAME=\"${scope}\"" "${cand}"; then
+        scope_file="${cand}"
+        break
+      fi
+    done
+    if [ -f "${scope_file}" ]; then break; fi
   done
 fi
 [ -f "${scope_file}" ] || { echo "unknown scope: ${scope}" >&2; exit 1; }
@@ -33,6 +43,13 @@ if [ -z "${owner}" ]; then
   echo "  set OWNER_ACCOUNT in the scope file, or export GCP_AGENT_OWNER_ACCOUNT before calling" >&2
   exit 1
 fi
-export CLOUDSDK_CORE_ACCOUNT="${owner}"
 unset GOOGLE_APPLICATION_CREDENTIALS
+if gcloud config configurations describe owner >/dev/null 2>&1; then
+  # One named configuration carries the owner's account AND its
+  # project; CLOUDSDK_CORE_ACCOUNT alone would take the project from
+  # whatever configuration happens to be active.
+  export CLOUDSDK_ACTIVE_CONFIG_NAME=owner
+else
+  export CLOUDSDK_CORE_ACCOUNT="${owner}"
+fi
 exec "$@"

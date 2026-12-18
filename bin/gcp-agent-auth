@@ -10,6 +10,12 @@
 #   gcp-agent-auth <scope> --check   verify the scope (never changes state)
 #   gcp-agent-auth <scope>           (re)pull the key from 1Password and
 #                                    activate the service account
+#   gcp-agent-auth <scope> --config <name> [--account <email>]
+#                                    create + log in an extra named
+#                                    configuration (never activated)
+#   gcp-agent-auth <scope> --use <name> -- <cmd>
+#                                    one command as that configuration,
+#                                    scoped to that one process
 #   gcp-agent-auth --list            list scopes
 #
 # Never prints key material or tokens. Exits non-zero if anything fails.
@@ -30,6 +36,10 @@ list_scopes() {
     case "${name}" in _template) continue ;; esac
     # shellcheck disable=SC1090
     . "${f}"
+    # SCOPE_NAME/SCOPE_DIR/SA come from the scope file just sourced;
+    # the checker cannot see through the dynamic source and suspects a
+    # SCOPES_DIR typo here.
+    # shellcheck disable=SC2153
     printf '%-16s %-55s %s\n' "${SCOPE_NAME}" "$HOME/${SCOPE_DIR}" "${SA}"
   done < <(scope_files)
 }
@@ -98,33 +108,50 @@ require_op() {
   fi
 }
 
-# Multi-account: the engine owns configuration "default" (the agent SA).
-# A named configuration is created once, logged in interactively, and
-# from then on never touched by activation -- activating the SA never
-# overwrites or logs out another account's configuration.
+# Multi-account: the engine owns configuration "default" (the agent SA)
+# and default stays the ACTIVE configuration. A named configuration is
+# created once and logged in per configuration; nothing here activates
+# it. Other configurations are reached per process only (--use,
+# gcloud --configuration, or CLOUDSDK_ACTIVE_CONFIG_NAME), so no engine
+# path can leave one active for later commands.
 cfg_create_login() {
-  local name="$1"
+  local name="$1" account="${2:-}"
   export CLOUDSDK_CONFIG="${CFG_ROOT}"
+  if [ -z "${account}" ] && [ "${name}" = "owner" ]; then
+    account="${OWNER_ACCOUNT:-}"
+  fi
   if gcloud config configurations describe "${name}" >/dev/null 2>&1; then
     echo "configuration '${name}' already exists in ${CFG_ROOT}; logging in (browser may open)" >&2
   else
-    gcloud config configurations create "${name}" 2>&1 | quiet >&2
-    echo "created configuration '${name}' in ${CFG_ROOT}" >&2
+    gcloud config configurations create "${name}" --no-activate 2>&1 | quiet >&2
+    echo "created configuration '${name}' in ${CFG_ROOT} (not activated)" >&2
   fi
-  gcloud config configurations activate "${name}" 2>&1 | quiet >&2
-  gcloud auth login --no-launch-browser 2>&1 | quiet >&2
-  echo "done: '${name}' logged in; switch back with: gcp-agent-auth ${SCOPE_NAME} --use default -- <cmd>" >&2
+  # --force is the browser flow; without it a stored but expired
+  # credential falls back to a terminal password prompt.
+  if [ -n "${account}" ]; then
+    gcloud auth login "${account}" --force --configuration "${name}" 2>&1 | quiet >&2
+  else
+    gcloud auth login --force --configuration "${name}" 2>&1 | quiet >&2
+  fi
+  gcloud config set project "${PROJECT}" --configuration "${name}" 2>&1 | quiet >&2
+  echo "done: '${name}' logged in (project ${PROJECT}); the active configuration is still default." >&2
+  echo "  run one command as it: gcloud --configuration ${name} <cmd> (or: gcp-agent-auth ${SCOPE_NAME} --use ${name} -- <cmd>)" >&2
 }
 
 cfg_use() {
   local name="$1"; shift
+  if [ "${1:-}" = "--" ]; then shift; fi
   export CLOUDSDK_CONFIG="${CFG_ROOT}"
   if ! gcloud config configurations describe "${name}" >/dev/null 2>&1; then
     echo "error: configuration '${name}' does not exist in ${CFG_ROOT}." >&2
     echo "  create + login once: gcp-agent-auth ${SCOPE_NAME} --config ${name}" >&2
     exit 1
   fi
-  gcloud config configurations activate "${name}" 2>&1 | quiet >&2
+  # The switch is scoped to THIS process: CLOUDSDK_ACTIVE_CONFIG_NAME
+  # overrides the active_config marker without changing it, so nothing
+  # is left switched over after the command ends. Never
+  # `configurations activate` here: that persists.
+  export CLOUDSDK_ACTIVE_CONFIG_NAME="${name}"
   exec "$@"
 }
 
@@ -139,6 +166,19 @@ check() {
   if [ -n "${other_cfgs}" ]; then
     echo "other:   configurations ${other_cfgs}(untouched by activation; one command as one of them: gcp-agent-auth ${SCOPE_NAME} --use <name> -- <cmd>)"
   fi
+  # Multi-account invariant (read-only): "default" holds the agent SA
+  # and is the ACTIVE configuration in this scope's config dir.
+  # CLOUDSDK_ACTIVE_CONFIG_NAME overrides the active_config marker
+  # (gcloud's own precedence); a missing marker reads as "default".
+  local active_cfg file_cfg default_acct
+  file_cfg="$(sed -n '1p' "${CFG_ROOT}/active_config" 2>/dev/null || true)"
+  active_cfg="${CLOUDSDK_ACTIVE_CONFIG_NAME:-${file_cfg:-default}}"
+  default_acct="$(gcloud config get-value account --configuration default 2>/dev/null | quiet)"
+  if [ "${active_cfg}" = "default" ] && [ "${default_acct}" = "${SA}" ]; then
+    pass "active configuration is default (account ${default_acct})"
+  else
+    fail "active configuration is '${active_cfg}' with default account '${default_acct:-<unset>}'; want 'default' = ${SA}. Fix: CLOUDSDK_CONFIG=${CFG_ROOT} gcloud config configurations activate default"
+  fi
   if [ -f "${KEY}" ]; then
     echo "keyfile: ${KEY} ($(stat -f %OLp "${KEY}" 2>/dev/null || stat -c %a "${KEY}" 2>/dev/null), key_id $(python3 -c "import json; print(json.load(open('${KEY}'))['private_key_id'])" 2>/dev/null || echo unknown))"
   else
@@ -148,7 +188,7 @@ check() {
   if [ -n "${GOOGLE_APPLICATION_CREDENTIALS:-}" ] && [ -f "${GOOGLE_APPLICATION_CREDENTIALS}" ]; then
     if gcloud auth application-default print-access-token >/dev/null 2>&1; then echo "ADC:     ok (GOOGLE_APPLICATION_CREDENTIALS)"; else echo "ADC:     FAILED"; fi
   else
-    echo "ADC:     (GOOGLE_APPLICATION_CREDENTIALS not set — sourced via env.sh when inside ${SCOPE_DIR})"
+    echo "ADC:     (GOOGLE_APPLICATION_CREDENTIALS not set; sourced via env.sh when inside ${SCOPE_DIR})"
   fi
   harness
   echo ""
@@ -168,7 +208,7 @@ run_in_dir() {
 harness() {
   echo ""
   echo "== harness (~/.zshenv guard, clean zsh shells)"
-  if grep -qF "${GUARD}" ~/.zshenv 2>/dev/null; then pass "guard present in ~/.zshenv"; else fail "guard missing in ~/.zshenv — run: grep -qF '${GUARD}' ~/.zshenv || { cp -p ~/.zshenv ~/.zshenv.bak-\$(date +%F); cat \"${SCOPE_HOME}/zshenv-snippet.zsh\" >> ~/.zshenv; }"; fi
+  if grep -qF "${GUARD}" ~/.zshenv 2>/dev/null; then pass "guard present in ~/.zshenv"; else fail "guard missing in ~/.zshenv; run: grep -qF '${GUARD}' ~/.zshenv || { cp -p ~/.zshenv ~/.zshenv.bak-\$(date +%F); cat \"${SCOPE_HOME}/zshenv-snippet.zsh\" >> ~/.zshenv; }"; fi
   if zsh -n ~/.zshenv 2>/dev/null; then pass "zsh -n ~/.zshenv (syntax ok)"; else fail "zsh -n ~/.zshenv syntax error"; fi
   # zsh reads ~/.zshenv AT STARTUP, before any command in -c runs. Two
   # consequences, both handled here:
@@ -196,7 +236,7 @@ harness() {
 case "${1:-}" in
   --list|-l) list_scopes; exit 0 ;;
   ""|-h|--help)
-    echo "usage: gcp-agent-auth <scope> [--check] | gcp-agent-auth <scope> --config <name> | gcp-agent-auth <scope> --use <name> -- <cmd> | gcp-agent-auth --list"
+    echo "usage: gcp-agent-auth <scope> [--check] | gcp-agent-auth <scope> --config <name> [--account <email>] | gcp-agent-auth <scope> --use <name> -- <cmd> | gcp-agent-auth --list"
     exit 1 ;;
 esac
 
@@ -216,7 +256,19 @@ export CLOUDSDK_CONFIG="${CFG_ROOT}"
 case "${1:-}" in
   --config)
     require_op
-    cfg_create_login "${2:?--config needs a configuration name}"
+    cfg_name="${2:?--config needs a configuration name}"
+    cfg_account=""
+    case "${3:-}" in
+      --account)
+        cfg_account="${4:?--account needs an account email}"
+        if [ "$#" -gt 4 ]; then
+          echo "usage: gcp-agent-auth ${SCOPE_NAME} --config <name> [--account <email>]" >&2; exit 1
+        fi ;;
+      "") ;;
+      *)
+        echo "usage: gcp-agent-auth ${SCOPE_NAME} --config <name> [--account <email>]" >&2; exit 1 ;;
+    esac
+    cfg_create_login "${cfg_name}" "${cfg_account}"
     exit 0 ;;
   --use)
     cfg_use "${2:?--use needs a configuration name}" "${@:3}"

@@ -25,9 +25,10 @@ directory, account email, project id or item name.
 
 - `bin/gcp-agent-auth` - the engine. `--list` | `<scope> --check` |
   `<scope>` (pull key from 1Password, activate the SA) |
-  `<scope> --config <name>` (create + interactively log in an extra
-  named configuration) | `<scope> --use <name> -- <cmd>` (one command
-  as that other account).
+  `<scope> --config <name> [--account <email>]` (create + log in an
+  extra named configuration; never activated) | `<scope> --use <name>
+  -- <cmd>` (one command as that other account, scoped to that one
+  process).
 - `bin/gcp-agent-as` - run one command as the scope's OWNER login, for
   owner-tier actions (IAM changes, key minting). The owner login comes
   from the scope file (`OWNER_ACCOUNT`) or the environment
@@ -37,13 +38,23 @@ directory, account email, project id or item name.
 
 ## Multi-account rules
 
-- The engine owns configuration `default` in a scope's config dir; the
-  agent SA always activates there.
-- Any other named configuration (a personal login alongside the SA, an
-  admin account) is created once with `--config` and is NEVER
-  overwritten, re-authenticated, or activated by engine activation.
-- `--use` runs one command as another configuration; it never mutates
-  credentials.
+- `default` in a scope's config dir is the agent SA, and it is the only
+  configuration the engine ever activates. Other named configurations
+  (a personal login alongside the SA, an owner login) are created once
+  with `--config` and logged in per configuration
+  (`auth login [<account>] --force --configuration <name>`); nothing
+  in the engine activates them.
+- Another configuration is reached PER PROCESS only: `--use <name> --
+  <cmd>` (exports `CLOUDSDK_ACTIVE_CONFIG_NAME` for that one command),
+  `gcloud --configuration <name> <cmd>`, or
+  `CLOUDSDK_ACTIVE_CONFIG_NAME=<name>`. After every engine path the
+  active configuration is still `default`.
+- `<scope> --check` FAILs when the active configuration (the config
+  dir's `active_config`, or a `CLOUDSDK_ACTIVE_CONFIG_NAME` override)
+  is not `default`, or when `default`'s account is not the scope's SA.
+  The repair command it prints is `CLOUDSDK_CONFIG=<config dir> gcloud
+  config configurations activate default`. Check stays read-only
+  (hard rule 2).
 
 ## The overlay boundary (family convention)
 
